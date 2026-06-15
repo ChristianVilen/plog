@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+html,
+body {
+    margin: 0;
+    height: 100%;
+    background-color: #052e16; /* green-950, avoids flash before mount */
+}
+
+#app {
+    height: 100vh;
+}

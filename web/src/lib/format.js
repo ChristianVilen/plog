@@ -1,0 +1,50 @@
+// Shared, dependency-free formatting helpers.
+
+const LEVELS = {
+    60: { label: "FATAL", class: "text-red-400" },
+    50: { label: "ERROR", class: "text-red-400" },
+    40: { label: "WARN ", class: "text-yellow-500" },
+    30: { label: "INFO ", class: "text-green-400" },
+    20: { label: "DEBUG", class: "text-blue-400" },
+    10: { label: "TRACE", class: "text-gray-500" },
+};
+
+export function formatLogLevel(level) {
+    return LEVELS[level] ?? { label: String(level ?? ""), class: "text-stone-400" };
+}
+
+export const LEVEL_CHOICES = [
+    { value: null, label: "All" },
+    { value: 60, label: "Fatal" },
+    { value: 50, label: "Error" },
+    { value: 40, label: "Warn" },
+    { value: 30, label: "Info" },
+    { value: 20, label: "Debug" },
+    { value: 10, label: "Trace" },
+];
+
+export function formatTime(time) {
+    const d = new Date(time);
+    if (Number.isNaN(d.getTime())) return "(invalid time)";
+    return d.toISOString().replace(/\.\d{3}/, "").replace("T", " ").replace("Z", "");
+}
+
+export function relativeTime(ms) {
+    if (ms < 0) ms = 0;
+    if (ms < 60_000) return `${Math.round(ms / 1000)}s ago`;
+    if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m ago`;
+    return `${Math.round(ms / 3_600_000)}h ago`;
+}
+
+// Label for a package/component key. null means "no component field".
+export function packageLabel(key) {
+    if (key === null) return "(no component)";
+    if (key === "not-json") return "unstructured";
+    return key;
+}
+
+// Compact count for tight UI: 999 -> "999", 1234 -> "1.2K", 1200000 -> "1.2M".
+const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+export function formatCount(n) {
+    return COMPACT.format(Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
+}
