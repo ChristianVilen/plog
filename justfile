@@ -11,8 +11,8 @@ all: build
 # vite empties web/dist on build, so restore the tracked .gitkeep that keeps
 # `go:embed all:dist` compilable on a fresh checkout.
 web:
-    npm --prefix web ci
-    npm --prefix web run build
+    pnpm --dir web install --frozen-lockfile
+    pnpm --dir web run build
     @touch web/dist/.gitkeep
 
 # Build the self-contained binary. Builds the frontend first.
@@ -23,13 +23,22 @@ build: web
 run: build
     ./{{binary}} --open
 
+# Build the frontend, then install the binary onto PATH (GOBIN, ~/go/bin by default).
+install: web
+    go install .
+
 # Frontend dev server with hot reload, proxying /api to a local binary on :3001.
 # Run the binary (fed by your logs) in another shell first.
 dev:
-    npm --prefix web run dev
+    pnpm --dir web run dev
 
-# Run go vet and build to check the backend compiles.
-check:
+# Run the backend (Go) and frontend (vitest) test suites.
+test:
+    go test ./...
+    pnpm --dir web run test
+
+# Run go vet, a compile check, and both test suites.
+check: test
     go vet ./...
     go build ./...
 

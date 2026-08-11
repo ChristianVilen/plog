@@ -30,6 +30,7 @@ import (
 
 func main() {
 	var (
+		host      = flag.String("host", "127.0.0.1", "interface to bind (use 0.0.0.0 to expose on the network)")
 		port      = flag.Int("port", envInt("PORT", 3001), "HTTP port to listen on")
 		open      = flag.Bool("open", false, "open the web UI in the default browser")
 		pipe      = flag.Bool("pipe", false, "also forward stdin to stdout (e.g. to chain into pino-pretty)")
@@ -38,7 +39,7 @@ func main() {
 	flag.Parse()
 
 	ring := buffer.New(*maxBuffer)
-	srv := server.New(ring, web.Assets())
+	srv := server.New(ring, web.Assets(), *maxBuffer)
 
 	var passthrough *os.File
 	if *pipe {
@@ -46,14 +47,16 @@ func main() {
 	}
 
 	// Ingest stdin in the background; the process stays up after EOF so the
-	// buffered logs remain viewable until the user exits.
+	// buffered logs remain viewable until the user exits. Either way the
+	// stream is over, so tell connected UIs.
 	go func() {
 		if err := ingest.Run(os.Stdin, srv.Publish, passthrough); err != nil {
 			fmt.Fprintf(os.Stderr, "\x1b[31m[plog] stdin read error: %v\x1b[0m\n", err)
 		}
+		srv.NotifyEOF()
 	}()
 
-	addr := net.JoinHostPort("", strconv.Itoa(*port))
+	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	httpSrv := &http.Server{Addr: addr, Handler: srv.Handler()}
 
 	ln, err := net.Listen("tcp", addr)
@@ -62,7 +65,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	url := fmt.Sprintf("http://localhost:%d", *port)
+	urlHost := *host
+	if urlHost == "" || urlHost == "0.0.0.0" || urlHost == "::" {
+		urlHost = "localhost"
+	}
+	url := fmt.Sprintf("http://%s", net.JoinHostPort(urlHost, strconv.Itoa(*port)))
 	fmt.Printf("\x1b[32m[plog] App available at \x1b[1m%s\x1b[0m\x1b[32m — Press Ctrl-C to exit\x1b[0m\n", url)
 	if *open {
 		openBrowser(url)

@@ -9,6 +9,7 @@
         item, // (index) => record
         row, // snippet(record) for a single row
         follow = $bindable(true), // whether the view is pinned to the bottom
+        trimmed = 0, // cumulative rows dropped from the front (memory cap)
     } = $props();
 
     const overscan = 8;
@@ -36,6 +37,27 @@
     export function scrollToBottom() {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
     }
+
+    // Center row i in the viewport and unpin from the bottom.
+    export function scrollToIndex(i) {
+        if (!viewport) return;
+        follow = false;
+        viewport.scrollTop = Math.max(0, i * rowHeight - (viewport.clientHeight - rowHeight) / 2);
+    }
+
+    // When the memory cap drops rows from the front, everything above shifts
+    // up; pull scrollTop back by the same distance so a reader who scrolled
+    // up keeps looking at the same lines. Pinned-to-bottom needs no help.
+    // The first run only records the baseline (null guard), so a remount
+    // after earlier trimming doesn't cause a spurious jump.
+    let lastTrimmed = null;
+    $effect(() => {
+        const t = trimmed;
+        if (lastTrimmed !== null && t > lastTrimmed && viewport && !follow) {
+            viewport.scrollTop = Math.max(0, viewport.scrollTop - (t - lastTrimmed) * rowHeight);
+        }
+        lastTrimmed = t;
+    });
 
     // Keep the view pinned to the newest entries while following.
     $effect(() => {

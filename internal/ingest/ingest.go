@@ -81,6 +81,64 @@ func compactIfObject(b []byte) []byte {
 	return buf.Bytes()
 }
 
+// stripANSI removes ANSI escape sequences — CSI (colors, cursor movement),
+// OSC (titles, hyperlinks; BEL- or ST-terminated), and other ESC-introduced
+// sequences — so wrapped plain-text lines don't show as garbage in the UI.
+// Returns b unchanged when it contains no escape byte.
+func stripANSI(b []byte) []byte {
+	i := bytes.IndexByte(b, 0x1b)
+	if i == -1 {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	out = append(out, b[:i]...)
+	for i < len(b) {
+		if b[i] != 0x1b {
+			out = append(out, b[i])
+			i++
+			continue
+		}
+		if i+1 >= len(b) {
+			break // trailing bare ESC: drop it
+		}
+		switch b[i+1] {
+		case '[': // CSI: parameter/intermediate bytes, then one final byte in 0x40-0x7E
+			j := i + 2
+			for j < len(b) && (b[j] < 0x40 || b[j] > 0x7e) {
+				j++
+			}
+			if j < len(b) {
+				j++
+			}
+			i = j
+		case ']': // OSC: runs until BEL or ST (ESC \)
+			j := i + 2
+			for j < len(b) {
+				if b[j] == 0x07 {
+					j++
+					break
+				}
+				if b[j] == 0x1b && j+1 < len(b) && b[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+		default: // e.g. charset designation ESC ( B: intermediates 0x20-0x2F, one final
+			j := i + 1
+			for j < len(b) && b[j] >= 0x20 && b[j] <= 0x2f {
+				j++
+			}
+			if j < len(b) {
+				j++
+			}
+			i = j
+		}
+	}
+	return out
+}
+
 type unstructured struct {
 	Time    int64  `json:"time"`
 	Package string `json:"package"`
@@ -91,7 +149,7 @@ func wrapUnstructured(line []byte) []byte {
 	out, _ := json.Marshal(unstructured{
 		Time:    Now(),
 		Package: "not-json",
-		Msg:     string(line),
+		Msg:     string(stripANSI(line)),
 	})
 	return out
 }

@@ -43,6 +43,18 @@ export function packageLabel(key) {
     return key;
 }
 
+// Colors for highlight rules, cycled by colorIdx: a solid dot for the pill
+// and a translucent row tint. Colorblind-validated as a set in this order
+// (adjacent-pair CVD ΔE >= 8.4 on a dark surface) — change only as a set.
+export const HIGHLIGHT_COLORS = [
+    { dot: "rgb(57,135,229)", bg: "rgba(57,135,229,0.25)" }, // blue
+    { dot: "rgb(217,89,38)", bg: "rgba(217,89,38,0.25)" }, // orange
+    { dot: "rgb(25,158,112)", bg: "rgba(25,158,112,0.25)" }, // aqua
+    { dot: "rgb(201,133,0)", bg: "rgba(201,133,0,0.25)" }, // yellow
+    { dot: "rgb(213,81,129)", bg: "rgba(213,81,129,0.25)" }, // magenta
+    { dot: "rgb(0,131,0)", bg: "rgba(0,131,0,0.35)" }, // green
+];
+
 // Compact count for tight UI: 999 -> "999", 1234 -> "1.2K", 1200000 -> "1.2M".
 const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 export function formatCount(n) {

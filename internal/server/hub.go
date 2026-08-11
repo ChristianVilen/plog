@@ -35,8 +35,13 @@ type Hub struct {
 	ring    *buffer.Ring
 	subs    map[*subscriber]struct{}
 	pending []buffer.Entry
+	eof     bool // stdin has ended; new subscribers are told immediately
 	stop    chan struct{}
 }
+
+// eofFrame is a named SSE event announcing that stdin reached EOF. The UI
+// switches from "Live" to "stream ended" on receipt.
+var eofFrame = []byte("event: eof\ndata: {}\n\n")
 
 func NewHub(ring *buffer.Ring) *Hub {
 	h := &Hub{
@@ -54,6 +59,21 @@ func (h *Hub) Publish(raw []byte) {
 	e := h.ring.Append(raw)
 	h.pending = append(h.pending, e)
 	h.mu.Unlock()
+}
+
+// NotifyEOF marks the stream as ended and tells every connected subscriber.
+// Pending entries are flushed first so the eof event arrives in order.
+func (h *Hub) NotifyEOF() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.eof {
+		return
+	}
+	h.eof = true
+	h.flushLocked()
+	for s := range h.subs {
+		h.sendLocked(s, eofFrame)
+	}
 }
 
 func (h *Hub) loop() {
@@ -120,23 +140,23 @@ func (h *Hub) dropLocked(s *subscriber) {
 }
 
 // subscribe registers a new client. It returns the initial backlog frame
-// (entries with seq > sinceSeq, may be nil), the highest seq covered by that
-// backlog, the subscriber's frame channel, and an unsubscribe func. Flushing
-// pending before snapshotting ensures the backlog and the live stream neither
-// gap nor overlap.
-func (h *Hub) subscribe(sinceSeq uint64) (backlog []byte, lastSeq uint64, ch chan []byte, cancel func()) {
+// (entries with seq > sinceSeq, may be nil), whether stdin has already ended,
+// the subscriber's frame channel, and an unsubscribe func. Flushing pending
+// before snapshotting ensures the backlog and the live stream neither gap nor
+// overlap.
+func (h *Hub) subscribe(sinceSeq uint64) (backlog []byte, eof bool, ch chan []byte, cancel func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	h.flushLocked()
-	entries, last := h.ring.Since(sinceSeq)
+	entries, _ := h.ring.Since(sinceSeq)
 	if len(entries) > 0 {
 		backlog = buildFrame(entries)
 	}
 
 	s := &subscriber{ch: make(chan []byte, subChanDepth)}
 	h.subs[s] = struct{}{}
-	return backlog, last, s.ch, func() {
+	return backlog, h.eof, s.ch, func() {
 		h.mu.Lock()
 		h.dropLocked(s)
 		h.mu.Unlock()

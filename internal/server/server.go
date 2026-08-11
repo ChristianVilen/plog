@@ -14,21 +14,28 @@ import (
 
 // Server wires the hub and static assets to HTTP handlers.
 type Server struct {
-	hub      *Hub
-	ring     *buffer.Ring
-	staticFS fs.FS
+	hub         *Hub
+	ring        *buffer.Ring
+	staticFS    fs.FS
+	configFrame []byte
 }
 
-func New(ring *buffer.Ring, staticFS fs.FS) *Server {
+func New(ring *buffer.Ring, staticFS fs.FS, maxBuffer int) *Server {
 	return &Server{
 		hub:      NewHub(ring),
 		ring:     ring,
 		staticFS: staticFS,
+		// Sent once per connection so the client can size its own retention
+		// to match the server's.
+		configFrame: []byte("event: config\ndata: {\"maxBuffer\":" + strconv.Itoa(maxBuffer) + "}\n\n"),
 	}
 }
 
 // Publish forwards a normalized entry into the hub.
 func (s *Server) Publish(raw []byte) { s.hub.Publish(raw) }
+
+// NotifyEOF tells connected clients that stdin has ended.
+func (s *Server) NotifyEOF() { s.hub.NotifyEOF() }
 
 // Handler returns the root HTTP handler.
 func (s *Server) Handler() http.Handler {
@@ -49,7 +56,7 @@ func (s *Server) staticHandler() http.Handler {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			w.Write([]byte("plog UI is not built into this binary.\n" +
-				"Build the frontend first: `just web` (or `npm --prefix web run build`), then rebuild.\n"))
+				"Build the frontend first: `just web` (or `pnpm --dir web run build`), then rebuild.\n"))
 		})
 	}
 	return files
@@ -69,13 +76,17 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// Disable proxy buffering (e.g. nginx) so events flush immediately.
 	h.Set("X-Accel-Buffering", "no")
 
-	backlog, _, ch, cancel := s.hub.subscribe(lastEventID(r))
+	backlog, eof, ch, cancel := s.hub.subscribe(lastEventID(r))
 	defer cancel()
 
 	// Suggest a fast client retry on disconnect.
 	w.Write([]byte("retry: 1000\n\n"))
+	w.Write(s.configFrame)
 	if backlog != nil {
 		w.Write(backlog)
+	}
+	if eof {
+		w.Write(eofFrame)
 	}
 	flusher.Flush()
 

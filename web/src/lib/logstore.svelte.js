@@ -13,20 +13,45 @@
 //   * Exclude rules ("pills") are part of the same predicate: hiding is free
 //     on the hot path, and rule changes rebuild exactly like any filter change.
 
+import { parseQuery, compileQuery } from "./query.js";
+import { HIGHLIGHT_COLORS } from "./format.js";
+
 // Sentinel meaning "component filter disabled".
 export const ALL = Symbol("all");
 
-const EXCLUDES_KEY = "plog.excludes";
+// Historical key name — kept so pills saved before highlight mode existed
+// (plain exclude rules) load unchanged.
+const RULES_KEY = "plog.excludes";
 
-// Restore persisted exclude rules; anything malformed degrades to [] —
+// A rule is one pill: mode "exclude" hides matching lines, mode "highlight"
+// tints them (colorIdx picks from HIGHLIGHT_COLORS).
+function makeRule(pattern, mode, enabled, colorIdx) {
+    return {
+        pattern,
+        patternLower: pattern.toLowerCase(),
+        mode,
+        enabled,
+        colorIdx,
+        count: 0,
+    };
+}
+
+// Restore persisted rules; anything malformed degrades to [] —
 // never block startup on bad stored state.
-function loadExcludes() {
+function loadRules() {
     try {
-        const parsed = JSON.parse(localStorage.getItem(EXCLUDES_KEY) ?? "[]");
+        const parsed = JSON.parse(localStorage.getItem(RULES_KEY) ?? "[]");
         if (!Array.isArray(parsed)) return [];
         return parsed
             .filter((e) => e && typeof e.pattern === "string" && e.pattern.trim().length > 0)
-            .map((e) => ({ pattern: e.pattern, enabled: Boolean(e.enabled), count: 0 }));
+            .map((e) =>
+                makeRule(
+                    e.pattern,
+                    e.mode === "highlight" ? "highlight" : "exclude",
+                    Boolean(e.enabled),
+                    Number.isInteger(e.colorIdx) ? e.colorIdx : 0,
+                ),
+            );
     } catch {
         return [];
     }
@@ -39,8 +64,8 @@ function packageKeyOf(o) {
 }
 
 function makePredicate(f, excludes) {
-    const text = f.text;
-    const hasText = text.length > 0;
+    // Compiled once per filter change; the hot path only runs the result.
+    const query = compileQuery(parseQuery(f.text));
     const level = f.level;
     const sinceMs = f.sinceMs;
     const hasSince = sinceMs !== null;
@@ -57,7 +82,7 @@ function makePredicate(f, excludes) {
         for (let i = 0; i < excludes.length; i++) {
             if (rec.msgLower.indexOf(excludes[i]) !== -1) return false;
         }
-        if (hasText && rec.search.indexOf(text) === -1) return false;
+        if (query !== null && !query(rec)) return false;
         return true;
     };
 }
@@ -65,24 +90,33 @@ function makePredicate(f, excludes) {
 export class LogStore {
     // --- reactive signals (small) -----------------------------------------
     connection = $state("connecting");
+    ended = $state(false); // stdin reached EOF server-side; overrides "Live"
     visibleCount = $state(0); // length of the filtered list
     statsTick = $state(0); // bumped when counts/components/health change
+    trimmedVisible = $state(0); // cumulative visible rows dropped by the memory cap
     components = $state([]); // package keys, in first-seen order
     filter = $state({ text: "", level: null, pkg: ALL, sinceMs: null });
-    excludes = $state(loadExcludes()); // [{ pattern, enabled, count }] — small, user-managed
+    rules = $state(loadRules()); // pills: [{ pattern, mode, enabled, colorIdx, count }] — small, user-managed
 
     // --- bulk storage (deliberately non-reactive) -------------------------
     #all = [];
     #visible = [];
     #nextId = 1;
-    #predicate = makePredicate({ text: "", level: null, pkg: ALL, sinceMs: null }, this.#enabledPatterns());
+    #maxEntries = 100_000; // overridden by the server's `config` event
+    #predicate = makePredicate({ text: "", level: null, pkg: ALL, sinceMs: null }, this.#enabledExcludes());
     #counts = new Map(); // pkgKey -> count
     #healths = new Map(); // pkgKey -> boolean
+
+    // Cumulative stream stats (all received entries, unfiltered, never trimmed).
+    // Plain fields on the hot path; the stats strip samples them on a timer.
+    #recvTotal = 0;
+    #recvErrors = 0; // level >= 50
+    #levelTotals = new Map(); // level number (or "none") -> count
 
     /** Ingest a batch of parsed log objects. O(batch). */
     add(objs) {
         const pred = this.#predicate;
-        const lows = this.excludes.map((e) => e.pattern.toLowerCase());
+        const lows = this.rules.map((e) => e.patternLower);
         const hits = new Array(lows.length).fill(0);
         let componentsChanged = false;
         for (let i = 0; i < objs.length; i++) {
@@ -96,6 +130,12 @@ export class LogStore {
                 msgLower: o.msg == null ? "" : String(o.msg).toLowerCase(),
             };
             this.#all.push(rec);
+
+            const lv = o.level;
+            this.#recvTotal++;
+            if (typeof lv === "number" && lv >= 50) this.#recvErrors++;
+            const lvKey = typeof lv === "number" ? lv : "none";
+            this.#levelTotals.set(lvKey, (this.#levelTotals.get(lvKey) ?? 0) + 1);
 
             for (let j = 0; j < lows.length; j++) {
                 if (rec.msgLower.indexOf(lows[j]) !== -1) hits[j]++;
@@ -114,16 +154,55 @@ export class LogStore {
             if (pred(rec)) this.#visible.push(rec);
         }
         for (let j = 0; j < hits.length; j++) {
-            if (hits[j]) this.excludes[j].count += hits[j];
+            if (hits[j]) this.rules[j].count += hits[j];
         }
+        this.#trim();
         this.visibleCount = this.#visible.length;
         this.statsTick++;
         if (componentsChanged) this.components = this.components; // nudge reactivity
     }
 
+    /** Match the server's retention limit so a long session can't grow forever. */
+    setMaxEntries(n) {
+        if (Number.isFinite(n) && n >= 1) {
+            this.#maxEntries = n;
+            if (this.#trim()) this.visibleCount = this.#visible.length;
+        }
+    }
+
+    /**
+     * Drop the oldest entries once the store overshoots the cap by 10%
+     * (chunked so the O(drop) splice is amortized, keeping add() O(batch)).
+     * Exclude-pill counts deliberately stay "matches ever seen".
+     */
+    #trim() {
+        const cap = this.#maxEntries;
+        if (this.#all.length <= cap * 1.1) return 0;
+        const dropped = this.#all.splice(0, this.#all.length - cap);
+        for (let i = 0; i < dropped.length; i++) {
+            const c = this.#counts.get(dropped[i].pkgKey);
+            if (c !== undefined) this.#counts.set(dropped[i].pkgKey, c - 1);
+        }
+        // Both arrays are id-ordered: cut #visible at the new oldest id.
+        const cutoff = this.#all[0].id;
+        const v = this.#visible;
+        let lo = 0;
+        let hi = v.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (v[mid].id < cutoff) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo > 0) {
+            v.splice(0, lo);
+            this.trimmedVisible += lo; // lets the list adjust scroll position
+        }
+        return lo;
+    }
+
     /** Recompute the visible list from scratch. O(all). Filter-change only. */
     #rebuild() {
-        this.#predicate = makePredicate(this.filter, this.#enabledPatterns());
+        this.#predicate = makePredicate(this.filter, this.#enabledExcludes());
         const pred = this.#predicate;
         const all = this.#all;
         const out = [];
@@ -136,7 +215,8 @@ export class LogStore {
 
     // --- filter setters ----------------------------------------------------
     setText(text) {
-        this.filter.text = text.toLowerCase();
+        // Kept verbatim; parseQuery handles case folding per clause.
+        this.filter.text = text;
         this.#rebuild();
     }
     setLevel(level) {
@@ -153,16 +233,25 @@ export class LogStore {
         this.#rebuild();
     }
 
-    // --- exclude rules -------------------------------------------------------
-    #enabledPatterns() {
-        return this.excludes.filter((e) => e.enabled).map((e) => e.pattern.toLowerCase());
+    // --- rules (exclude/highlight pills) ----------------------------------
+    #enabledExcludes() {
+        return this.rules
+            .filter((e) => e.enabled && e.mode === "exclude")
+            .map((e) => e.patternLower);
     }
 
-    #persistExcludes() {
+    #persistRules() {
         try {
             localStorage.setItem(
-                EXCLUDES_KEY,
-                JSON.stringify(this.excludes.map((e) => ({ pattern: e.pattern, enabled: e.enabled }))),
+                RULES_KEY,
+                JSON.stringify(
+                    this.rules.map((e) => ({
+                        pattern: e.pattern,
+                        enabled: e.enabled,
+                        mode: e.mode,
+                        colorIdx: e.colorIdx,
+                    })),
+                ),
             );
         } catch {
             // Storage unavailable/full — rules still work for this session.
@@ -170,51 +259,102 @@ export class LogStore {
     }
 
     /** One O(all) scan; only runs on user-driven add/edit of a rule. */
-    #countMatches(pattern) {
-        const low = pattern.toLowerCase();
+    #countMatches(patternLower) {
         const all = this.#all;
         let n = 0;
         for (let i = 0; i < all.length; i++) {
-            if (all[i].msgLower.indexOf(low) !== -1) n++;
+            if (all[i].msgLower.indexOf(patternLower) !== -1) n++;
         }
         return n;
     }
 
-    #excludesChanged() {
-        this.#persistExcludes();
-        this.#rebuild();
+    /** Highlight rules only change styling, so they skip the O(all) rebuild. */
+    #rulesChanged(affectsVisibility) {
+        this.#persistRules();
+        if (affectsVisibility) this.#rebuild();
     }
 
-    addExclude(pattern) {
+    addRule(pattern, mode = "exclude") {
         const p = String(pattern ?? "").trim();
         if (!p) return;
-        const existing = this.excludes.find((e) => e.pattern === p);
+        const existing = this.rules.find((e) => e.pattern === p && e.mode === mode);
         if (existing) {
             existing.enabled = true;
         } else {
-            this.excludes.push({ pattern: p, enabled: true, count: this.#countMatches(p) });
+            // Smallest color index not taken by another highlight pill.
+            let colorIdx = 0;
+            if (mode === "highlight") {
+                const used = new Set(
+                    this.rules.filter((r) => r.mode === "highlight").map((r) => r.colorIdx),
+                );
+                while (used.has(colorIdx)) colorIdx++;
+            }
+            const rule = makeRule(p, mode, true, colorIdx);
+            rule.count = this.#countMatches(rule.patternLower);
+            this.rules.push(rule);
         }
-        this.#excludesChanged();
+        this.#rulesChanged(mode === "exclude");
     }
 
-    toggleExclude(pattern) {
-        const e = this.excludes.find((x) => x.pattern === pattern);
-        if (!e) return;
-        e.enabled = !e.enabled;
-        this.#excludesChanged();
+    toggleRule(rule) {
+        rule.enabled = !rule.enabled;
+        this.#rulesChanged(rule.mode === "exclude");
     }
 
-    removeExclude(pattern) {
-        const i = this.excludes.findIndex((x) => x.pattern === pattern);
+    removeRule(rule) {
+        const i = this.rules.indexOf(rule);
         if (i === -1) return;
-        this.excludes.splice(i, 1);
-        this.#excludesChanged();
+        this.rules.splice(i, 1);
+        this.#rulesChanged(rule.mode === "exclude");
     }
 
     /** Rename a rule: drop the old pill, add the new pattern (empty text just removes). */
-    editExclude(oldPattern, newPattern) {
-        this.removeExclude(oldPattern);
-        this.addExclude(newPattern);
+    editRule(rule, newPattern) {
+        const mode = rule.mode;
+        this.removeRule(rule);
+        this.addRule(newPattern, mode);
+    }
+
+    /** Row tint for a highlight rule matching rec's msg, or null. Cheap: few rules. */
+    highlightOf(rec) {
+        const rules = this.rules;
+        for (let i = 0; i < rules.length; i++) {
+            const r = rules[i];
+            if (r.mode !== "highlight" || !r.enabled) continue;
+            if (rec.msgLower.indexOf(r.patternLower) !== -1) {
+                return HIGHLIGHT_COLORS[r.colorIdx % HIGHLIGHT_COLORS.length].bg;
+            }
+        }
+        return null;
+    }
+
+    /** Download the currently visible (filtered) entries as JSONL. */
+    exportVisible() {
+        const lines = this.#visible.map((r) => JSON.stringify(r.o)).join("\n");
+        const blob = new Blob([lines + "\n"], { type: "application/x-ndjson" });
+        const url = URL.createObjectURL(blob);
+        const stamp = new Date()
+            .toISOString()
+            .replace(/\.\d{3}Z$/, "Z")
+            .replaceAll(":", "-");
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `plog_filtered_${stamp}.jsonl`;
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    /**
+     * Index of the nearest visible error entry (level >= 50), walking from
+     * fromIdx (exclusive) in direction dir (+1/-1). Returns -1 if none.
+     */
+    findLevelIndex(fromIdx, dir) {
+        const v = this.#visible;
+        for (let i = fromIdx + dir; i >= 0 && i < v.length; i += dir) {
+            const lv = v[i].o.level;
+            if (lv !== undefined && lv >= 50) return i;
+        }
+        return -1;
     }
 
     // --- read accessors (called from render, cheap) -----------------------
@@ -229,12 +369,23 @@ export class LogStore {
         return this.#visible.indexOf(rec);
     }
     count(key) {
+        this.statsTick; // subscribes any reactive caller, so counters stay live
         return this.#counts.get(key) ?? 0;
     }
+    /** Cumulative received/error counts; the stats strip diffs these per second. */
+    statsCounters() {
+        return { total: this.#recvTotal, errors: this.#recvErrors };
+    }
+    /** Cumulative per-level counts (read-only). */
+    levelTotals() {
+        return this.#levelTotals;
+    }
     total() {
+        this.statsTick;
         return this.#all.length;
     }
     health(key) {
+        this.statsTick;
         return this.#healths.get(key);
     }
 }
