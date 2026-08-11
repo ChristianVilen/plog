@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -37,17 +38,19 @@ type Hub struct {
 	pending []buffer.Entry
 	eof     bool // stdin has ended; new subscribers are told immediately
 	stop    chan struct{}
+	dbg     *log.Logger
 }
 
 // eofFrame is a named SSE event announcing that stdin reached EOF. The UI
 // switches from "Live" to "stream ended" on receipt.
 var eofFrame = []byte("event: eof\ndata: {}\n\n")
 
-func NewHub(ring *buffer.Ring) *Hub {
+func NewHub(ring *buffer.Ring, dbg *log.Logger) *Hub {
 	h := &Hub{
 		ring: ring,
 		subs: make(map[*subscriber]struct{}),
 		stop: make(chan struct{}),
+		dbg:  dbg,
 	}
 	go h.loop()
 	return h
@@ -137,6 +140,7 @@ func (h *Hub) dropLocked(s *subscriber) {
 	s.closed = true
 	close(s.ch)
 	delete(h.subs, s)
+	h.dbg.Printf("dropped a subscriber (%d left)", len(h.subs))
 }
 
 // subscribe registers a new client. It returns the initial backlog frame

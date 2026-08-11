@@ -4,6 +4,7 @@ package server
 
 import (
 	"io/fs"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,13 +19,18 @@ type Server struct {
 	ring        *buffer.Ring
 	staticFS    fs.FS
 	configFrame []byte
+	dbg         *log.Logger
 }
 
-func New(ring *buffer.Ring, staticFS fs.FS, maxBuffer int) *Server {
+// New builds the server. dbg receives plog's own diagnostics (connection
+// lifecycle, slow-subscriber drops); pass a logger writing to io.Discard to
+// silence it.
+func New(ring *buffer.Ring, staticFS fs.FS, maxBuffer int, dbg *log.Logger) *Server {
 	return &Server{
-		hub:      NewHub(ring),
+		hub:      NewHub(ring, dbg),
 		ring:     ring,
 		staticFS: staticFS,
+		dbg:      dbg,
 		// Sent once per connection so the client can size its own retention
 		// to match the server's.
 		configFrame: []byte("event: config\ndata: {\"maxBuffer\":" + strconv.Itoa(maxBuffer) + "}\n\n"),
@@ -76,8 +82,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// Disable proxy buffering (e.g. nginx) so events flush immediately.
 	h.Set("X-Accel-Buffering", "no")
 
-	backlog, eof, ch, cancel := s.hub.subscribe(lastEventID(r))
+	since := lastEventID(r)
+	backlog, eof, ch, cancel := s.hub.subscribe(since)
 	defer cancel()
+	s.dbg.Printf("stream client %s connected (resume from seq %d)", r.RemoteAddr, since)
+	defer s.dbg.Printf("stream client %s disconnected", r.RemoteAddr)
 
 	// Suggest a fast client retry on disconnect.
 	w.Write([]byte("retry: 1000\n\n"))

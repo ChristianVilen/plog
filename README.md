@@ -37,11 +37,19 @@ buffered logs stay viewable until you Ctrl-C.
 - **Download filtered** exports only what the current filters show;
   **Download snapshot** exports everything in the buffer.
 
-To also forward logs through to stdout (e.g. to chain into `pino-pretty`):
+By default plog also renders the logs in your terminal (time, level, component,
+message — colored when stdout is a terminal), so you keep a live tail next to
+the web UI. `--output raw` forwards stdin byte-for-byte instead (e.g. to chain
+into `pino-pretty` or `grep`), and `--output quiet` keeps stdout silent:
 
 ```shell
-./run-your-app.sh | plog --pipe | pino-pretty
+./run-your-app.sh | plog                            # web UI + pretty terminal tail
+./run-your-app.sh | plog --output raw | pino-pretty # web UI + your own formatter
+./run-your-app.sh | plog --output quiet             # web UI only
 ```
+
+plog's own messages always go to stderr, so stdout stays pure log output;
+`--debug` adds diagnostics there (client connects, slow-subscriber drops, EOF).
 
 ### Flags
 
@@ -50,7 +58,8 @@ To also forward logs through to stdout (e.g. to chain into `pino-pretty`):
 | `--host`            | `127.0.0.1` | Interface to bind (`0.0.0.0` to expose on the network).  |
 | `--port`            | `3001`      | HTTP port (or set `PORT`).                               |
 | `--open`            | `false`     | Open the UI in the default browser.                      |
-| `--pipe`            | `false`     | Also forward stdin to stdout.                            |
+| `--output`          | `pretty`    | Stdout mode: `pretty` (rendered lines), `raw` (verbatim passthrough), `quiet`. |
+| `--debug`           | `false`     | Log plog's own diagnostics to stderr.                    |
 | `--max-buffer`      | `100000`    | Max entries retained in memory (oldest dropped first; the browser applies the same cap). |
 
 ## How it works
