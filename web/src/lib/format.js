@@ -1,16 +1,20 @@
 // Shared, dependency-free formatting helpers.
 
+// `class` colors text on the dark log surface; `badge` is a solid fill for
+// the light modal header.
 const LEVELS = {
-    60: { label: "FATAL", class: "text-red-400" },
-    50: { label: "ERROR", class: "text-red-400" },
-    40: { label: "WARN ", class: "text-yellow-500" },
-    30: { label: "INFO ", class: "text-green-400" },
-    20: { label: "DEBUG", class: "text-blue-400" },
-    10: { label: "TRACE", class: "text-gray-500" },
+    60: { label: "FATAL", class: "text-red-400", badge: "bg-red-700" },
+    50: { label: "ERROR", class: "text-red-400", badge: "bg-red-600" },
+    40: { label: "WARN ", class: "text-yellow-500", badge: "bg-amber-500" },
+    30: { label: "INFO ", class: "text-green-400", badge: "bg-green-600" },
+    20: { label: "DEBUG", class: "text-blue-400", badge: "bg-blue-500" },
+    10: { label: "TRACE", class: "text-gray-500", badge: "bg-stone-400" },
 };
 
 export function formatLogLevel(level) {
-    return LEVELS[level] ?? { label: String(level ?? ""), class: "text-stone-400" };
+    return (
+        LEVELS[level] ?? { label: String(level ?? ""), class: "text-stone-400", badge: "bg-stone-500" }
+    );
 }
 
 export const LEVEL_CHOICES = [

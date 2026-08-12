@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseQuery, compileQuery } from "./query.js";
+import { parseQuery, compileQuery, highlightTerms, segmentMsg, filterClause } from "./query.js";
 
 // Build a record the way logstore does: parsed object + lowercased JSON text.
 function rec(o) {
@@ -122,5 +122,120 @@ describe("compileQuery", () => {
         expect(match('package=api "slow request" -/error/', o)).toBe(true);
         expect(match('package=api "slow request" -/slow/', o)).toBe(false);
         expect(match("package=worker slow", o)).toBe(false);
+    });
+});
+
+describe("highlightTerms", () => {
+    it("keeps plain terms and quoted phrases", () => {
+        const terms = highlightTerms(parseQuery('timeout "connection lost"'));
+        expect(terms).toEqual([
+            { type: "text", value: "timeout" },
+            { type: "text", value: "connection lost" },
+        ]);
+    });
+
+    it("drops negated clauses (they match by absence)", () => {
+        expect(highlightTerms(parseQuery("-tick"))).toEqual([]);
+    });
+
+    it("drops field clauses (they match a field, not the message)", () => {
+        expect(highlightTerms(parseQuery("req.url=login"))).toEqual([]);
+    });
+
+    it("keeps regexes", () => {
+        const terms = highlightTerms(parseQuery("/t.ck/"));
+        expect(terms).toHaveLength(1);
+        expect(terms[0].type).toBe("regex");
+        expect(terms[0].re).toBeInstanceOf(RegExp);
+    });
+
+    it("returns [] for an empty query", () => {
+        expect(highlightTerms(parseQuery(""))).toEqual([]);
+    });
+});
+
+describe("segmentMsg", () => {
+    const terms = (q) => highlightTerms(parseQuery(q));
+
+    it("returns [] for empty text", () => {
+        expect(segmentMsg("", terms("foo"))).toEqual([]);
+    });
+
+    it("returns one unhit segment when there are no terms", () => {
+        expect(segmentMsg("hello world", [])).toEqual([{ text: "hello world", hit: false }]);
+    });
+
+    it("returns one unhit segment when nothing matches", () => {
+        expect(segmentMsg("hello world", terms("zzz"))).toEqual([
+            { text: "hello world", hit: false },
+        ]);
+    });
+
+    it("marks matches case-insensitively", () => {
+        expect(segmentMsg("Invalid JWT here", terms("jwt"))).toEqual([
+            { text: "Invalid ", hit: false },
+            { text: "JWT", hit: true },
+            { text: " here", hit: false },
+        ]);
+    });
+
+    it("marks every occurrence of a term", () => {
+        expect(segmentMsg("tick tock tick", terms("tick"))).toEqual([
+            { text: "tick", hit: true },
+            { text: " tock ", hit: false },
+            { text: "tick", hit: true },
+        ]);
+    });
+
+    it("merges overlapping matches from different terms", () => {
+        // "signa" covers 0-5 and "nature" covers 3-9 of "signature".
+        expect(segmentMsg("signature", terms("signa nature"))).toEqual([
+            { text: "signature", hit: true },
+        ]);
+    });
+
+    it("marks regex matches", () => {
+        expect(segmentMsg("tick and tock", terms("/t.ck/"))).toEqual([
+            { text: "tick", hit: true },
+            { text: " and ", hit: false },
+            { text: "tock", hit: true },
+        ]);
+    });
+
+    it("handles a match at the very end", () => {
+        expect(segmentMsg("boot jwt", terms("jwt"))).toEqual([
+            { text: "boot ", hit: false },
+            { text: "jwt", hit: true },
+        ]);
+    });
+});
+
+describe("filterClause", () => {
+    it("joins the path with dots", () => {
+        expect(filterClause(["context", "request", "method"], "GET")).toBe(
+            "context.request.method=GET",
+        );
+    });
+
+    it("quotes values containing whitespace", () => {
+        expect(filterClause(["msg"], "connection lost")).toBe('msg="connection lost"');
+    });
+
+    it("stringifies non-string values", () => {
+        expect(filterClause(["status"], 404)).toBe("status=404");
+        expect(filterClause(["ok"], true)).toBe("ok=true");
+        expect(filterClause(["ref"], null)).toBe("ref=null");
+    });
+
+    it("round-trips through the parser as a field clause", () => {
+        const clause = parseQuery(filterClause(["req", "url"], "/v1/login"))[0];
+        expect(clause).toMatchObject({ type: "field", path: ["req", "url"], value: "/v1/login" });
+    });
+
+    it("round-trips a quoted value with spaces", () => {
+        const o = { err: { message: "Invalid JWT Signature" } };
+        const q = filterClause(["err", "message"], "Invalid JWT Signature");
+        const pred = compileQuery(parseQuery(q));
+        expect(pred({ o, search: JSON.stringify(o).toLowerCase() })).toBe(true);
     });
 });

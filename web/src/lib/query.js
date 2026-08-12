@@ -117,6 +117,87 @@ function clauseHits(clause, rec) {
 }
 
 /**
+ * The clauses worth highlighting in a matching row's message: non-negated
+ * text terms/phrases (as {type:"text", value}) and regexes ({type:"regex",
+ * re}). Field clauses are dropped — they match a specific field, not the
+ * message text. Negated clauses match by absence, so there is nothing to mark.
+ */
+export function highlightTerms(clauses) {
+    const out = [];
+    for (const c of clauses ?? []) {
+        if (c.negate) continue;
+        if (c.type === "text" && c.value) out.push({ type: "text", value: c.value });
+        else if (c.type === "regex") out.push({ type: "regex", re: c.re });
+    }
+    return out;
+}
+
+/**
+ * Split text into ordered segments [{text, hit}] where hit spans are the
+ * (merged) case-insensitive matches of the given highlight terms. The
+ * segments always concatenate back to the original text.
+ */
+export function segmentMsg(text, terms) {
+    if (!text) return [];
+    if (!terms || terms.length === 0) return [{ text, hit: false }];
+
+    // Collect [start, end) ranges for every match of every term.
+    const ranges = [];
+    const lower = text.toLowerCase();
+    for (const t of terms) {
+        if (t.type === "text") {
+            let from = 0;
+            for (;;) {
+                const i = lower.indexOf(t.value, from);
+                if (i === -1) break;
+                ranges.push([i, i + t.value.length]);
+                from = i + t.value.length;
+            }
+        } else if (t.type === "regex") {
+            const re = new RegExp(t.re.source, "gi");
+            let m;
+            while ((m = re.exec(text)) !== null) {
+                if (m[0].length === 0) {
+                    re.lastIndex++; // zero-length match: step forward, don't loop
+                    continue;
+                }
+                ranges.push([m.index, m.index + m[0].length]);
+            }
+        }
+    }
+    if (ranges.length === 0) return [{ text, hit: false }];
+
+    // Merge overlapping/touching ranges, then emit alternating segments.
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i++) {
+        const last = merged[merged.length - 1];
+        if (ranges[i][0] <= last[1]) last[1] = Math.max(last[1], ranges[i][1]);
+        else merged.push(ranges[i]);
+    }
+    const out = [];
+    let pos = 0;
+    for (const [s, e] of merged) {
+        if (s > pos) out.push({ text: text.slice(pos, s), hit: false });
+        out.push({ text: text.slice(s, e), hit: true });
+        pos = e;
+    }
+    if (pos < text.length) out.push({ text: text.slice(pos), hit: false });
+    return out;
+}
+
+/**
+ * Build a `path=value` query clause for a clicked key/value in the detail
+ * view, in the same syntax parseQuery understands. Values with whitespace
+ * get quoted so they survive tokenization.
+ */
+export function filterClause(path, value) {
+    let v = typeof value === "string" ? value : JSON.stringify(value);
+    if (/\s/.test(v)) v = `"${v}"`;
+    return `${path.join(".")}=${v}`;
+}
+
+/**
  * Compile clauses into a predicate `(rec) => boolean` over records shaped
  * like the store's ({o: parsed object, search: lowercased JSON text}).
  * Returns null when there is nothing to filter on.

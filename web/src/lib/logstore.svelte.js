@@ -13,7 +13,7 @@
 //   * Exclude rules ("pills") are part of the same predicate: hiding is free
 //     on the hot path, and rule changes rebuild exactly like any filter change.
 
-import { parseQuery, compileQuery } from "./query.js";
+import { parseQuery, compileQuery, highlightTerms } from "./query.js";
 import { HIGHLIGHT_COLORS } from "./format.js";
 
 // Sentinel meaning "component filter disabled".
@@ -97,6 +97,7 @@ export class LogStore {
     components = $state([]); // package keys, in first-seen order
     filter = $state({ text: "", level: null, pkg: ALL, sinceMs: null });
     rules = $state(loadRules()); // pills: [{ pattern, mode, enabled, colorIdx, count }] — small, user-managed
+    searchTerms = $state([]); // positive text/regex clauses of filter.text, for row highlighting
 
     // --- bulk storage (deliberately non-reactive) -------------------------
     #all = [];
@@ -217,7 +218,14 @@ export class LogStore {
     setText(text) {
         // Kept verbatim; parseQuery handles case folding per clause.
         this.filter.text = text;
+        this.searchTerms = highlightTerms(parseQuery(text));
         this.#rebuild();
+    }
+
+    /** AND another clause onto the current query (used by click-to-filter). */
+    appendClause(clause) {
+        const base = this.filter.text.trim();
+        this.setText(base ? `${base} ${clause}` : clause);
     }
     setLevel(level) {
         this.filter.level = level;
