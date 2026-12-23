@@ -10,9 +10,11 @@ all: build
 # Build the Svelte frontend into web/dist (embedded via go:embed).
 # vite empties web/dist on build, so restore the tracked .gitkeep that keeps
 # `go:embed all:dist` compilable on a fresh checkout.
+# Use `cd web`, not `pnpm --dir web`: corepack reads the pnpm version pin from the
+# current folder, and the wrong version refuses to run.
 web:
-    pnpm --dir web install --frozen-lockfile
-    pnpm --dir web run build
+    cd web && pnpm install --frozen-lockfile
+    cd web && pnpm run build
     @touch web/dist/.gitkeep
 
 # Build the self-contained binary. Builds the frontend first.
@@ -30,12 +32,12 @@ install: web
 # Frontend dev server with hot reload, proxying /api to a local binary on :3001.
 # Run the binary (fed by your logs) in another shell first.
 dev:
-    pnpm --dir web run dev
+    cd web && pnpm run dev
 
 # Run the backend (Go) and frontend (vitest) test suites.
 test:
     go test ./...
-    pnpm --dir web run test
+    cd web && pnpm run test
 
 # Run go vet, a compile check, and both test suites.
 check: test
