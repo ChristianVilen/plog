@@ -69,12 +69,13 @@ func Normalize(line []byte) []byte {
 // compactIfObject returns a compacted copy of b if it is a valid JSON object,
 // else nil.
 func compactIfObject(b []byte) []byte {
-	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
+	if len(b) == 0 || b[0] != '{' {
 		return nil
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(b))
 	// json.Compact strips insignificant whitespace so every entry is one line.
+	// It also validates b, so a separate json.Valid would only scan twice.
 	if err := json.Compact(&buf, b); err != nil {
 		return nil
 	}
